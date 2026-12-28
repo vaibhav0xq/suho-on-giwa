@@ -9,7 +9,7 @@ Suho now reads and writes activity through `ActivityStore` instead of direct fil
 - Git behavior: generated index data is ignored; only `data/.gitkeep` is tracked.
 - Source: `lib/local-activity-store.ts`
 
-The hosted testnet build can read wallet-specific activity directly from GIWA events, so a managed database is optional for the current scope.
+The hosted testnet build can read wallet-specific activity directly from GIWA contract state, so a managed database is optional for the current scope.
 
 ## Optional Managed Store
 
@@ -36,8 +36,8 @@ The API and GIWA sync modules should only call the store contract/facade. Do not
 
 ## Sync Flow
 
-1. `lib/guarded-send-sync.ts` reads live GIWA `GuardedSend.Sent` logs.
-2. It reads `sendAt(id)` to get current `claimed/cancelled` state.
+1. `lib/guarded-send-sync.ts` lists send ids from the contract: `pendingOf(sender)` for sent, `sendCount()` for incoming.
+2. It reads `sendAt(id)` to get current `claimed/cancelled` state and one `Sent` log per matching send for the original amount and transaction hash.
 3. It writes normalized records through `ActivityStore`.
 4. API routes merge chain-synced rows with indexed rows and return current activity.
 

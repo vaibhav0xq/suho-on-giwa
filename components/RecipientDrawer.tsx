@@ -1,8 +1,8 @@
 import { Copy, ExternalLink, X } from "lucide-react";
-import { formatEther } from "viem";
 import type { PendingSend, TrustReport } from "../lib/suho-types";
 import {
   NEUTRAL_ICON,
+  amountLabel,
   explorerAddressUrl,
   registryStatuses,
   releaseLabel,
@@ -103,7 +103,7 @@ export function RecipientDrawer({
                     <button key={`profile-activity-${send.id.toString()}`} onClick={() => onSelectSend(send)} className="info-line">
                       <span className="grow stack gap-2">
                         <b className="ladder__label">{direction}</b>
-                        <small className="trow__sub">{formatEther(send.amount)} ETH - {releaseLabel(send, now)}</small>
+                        <small className="trow__sub">{amountLabel(send)} - {releaseLabel(send, now)}</small>
                       </span>
                       <span className={sendStatusPill(send)}>{sendStatus(send)}</span>
                     </button>

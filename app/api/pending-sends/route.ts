@@ -37,18 +37,17 @@ export async function GET(request: Request) {
   let syncedRows: GuardedSendInput[] = [];
 
   try {
-    const syncResult = await syncGuardedSendsForAddress(address, role);
-    syncedRows = syncResult.rows;
-    syncWarning = "cacheWarning" in syncResult ? syncResult.cacheWarning : undefined;
+    syncedRows = await syncGuardedSendsForAddress(address, role);
   } catch (error) {
-    syncWarning = error instanceof Error ? error.message : "Guarded send sync failed.";
+    console.error("Guarded send read failed", error);
+    syncWarning = "Could not read guarded sends from GIWA.";
   }
 
   let indexedRows: GuardedSendInput[] = [];
   try {
     indexedRows = await readGuardedSendsForAddress(address, role, includeClosed);
   } catch (error) {
-    syncWarning = syncWarning ?? (error instanceof Error ? error.message : "Activity index read failed.");
+    console.error("Activity index read failed", error);
   }
 
   const rows = mergeRows(syncedRows, indexedRows, includeClosed);
