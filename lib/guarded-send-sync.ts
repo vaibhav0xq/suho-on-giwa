@@ -4,14 +4,20 @@ import { contracts, guardedSendAbi } from "./app-contracts";
 import { upsertGuardedSends } from "./activity-index";
 import { GIWA_RPC_URL, GIWA_SEPOLIA } from "./giwa";
 
-const client = createPublicClient({ chain: GIWA_SEPOLIA, transport: http(GIWA_RPC_URL) });
+// GIWA limits requests per second, so contract reads share one multicall and refused requests wait longer.
+const client = createPublicClient({
+  chain: GIWA_SEPOLIA,
+  transport: http(GIWA_RPC_URL, { retryCount: 5, retryDelay: 300 }),
+  batch: { multicall: { batchSize: 8_192 } }
+});
 const guardedDeploymentBlock = BigInt(deployments.contracts.GuardedSend.blockNumber);
 const DEFAULT_SYNC_BLOCK_SPAN = 4_000n;
 /** GIWA Sepolia rejects eth_getLogs over more than 10,000 blocks. */
 const MAX_EVENT_BLOCK_SPAN = 10_000n;
 const GIWA_BLOCK_SECONDS = 1n;
 const EVENT_SEARCH_MARGIN = 60n;
-const READ_BATCH_SIZE = 10;
+const READ_BATCH_SIZE = 200;
+const LOG_BATCH_SIZE = 3;
 const recallWindow = BigInt(deployments.contracts.GuardedSend.recallWindow);
 
 type PendingTuple = readonly [`0x${string}`, `0x${string}`, bigint, bigint, boolean, boolean];
@@ -81,10 +87,10 @@ async function readFromSentEvent(eventRow: SentEventRow) {
   return serializePending(eventRow.id, { ...liveRow, amount: eventRow.amount }, eventRow.transactionHash);
 }
 
-async function mapInBatches<T, R>(items: readonly T[], run: (item: T) => Promise<R>) {
+async function mapInBatches<T, R>(items: readonly T[], size: number, run: (item: T) => Promise<R>) {
   const results: R[] = [];
-  for (let start = 0; start < items.length; start += READ_BATCH_SIZE) {
-    results.push(...await Promise.all(items.slice(start, start + READ_BATCH_SIZE).map(run)));
+  for (let start = 0; start < items.length; start += size) {
+    results.push(...await Promise.all(items.slice(start, start + size).map(run)));
   }
   return results;
 }
@@ -101,34 +107,48 @@ async function readSendCached(id: bigint) {
   return row;
 }
 
-/**
- * Finds the Sent event of one send without scanning the chain. The send time is releaseAt minus the
- * recall window, so its block is estimated from the latest block and corrected by the real timestamp.
- */
-async function readSentEvent(id: bigint, row: PendingObject, latest: { number: bigint; timestamp: bigint }) {
-  const known = sentEvents.get(id);
-  if (known) return known;
+/** GIWA makes one block per second and releaseAt is send time plus recall window, so the send block is known. */
+function sentBlock(row: PendingObject, latest: { number: bigint; timestamp: bigint }) {
+  const block = latest.number - (latest.timestamp - (row.releaseAt - recallWindow)) / GIWA_BLOCK_SECONDS;
+  if (block < guardedDeploymentBlock) return guardedDeploymentBlock;
+  return block > latest.number ? latest.number : block;
+}
 
-  const sentAt = row.releaseAt - recallWindow;
-  let block = latest.number - (latest.timestamp - sentAt) / GIWA_BLOCK_SECONDS;
-  if (block < guardedDeploymentBlock) block = guardedDeploymentBlock;
-  if (block > latest.number) block = latest.number;
-  const near = await client.getBlock({ blockNumber: block });
-  block += (sentAt - near.timestamp) / GIWA_BLOCK_SECONDS;
+/** Loads Sent events for these sends. Sends made close together share one log request. */
+async function loadSentEvents(sends: { id: bigint; row: PendingObject }[]) {
+  const missing = sends.filter(({ id }) => !sentEvents.has(id));
+  if (missing.length === 0) return;
 
-  const [log] = await client.getContractEvents({
-    address: contracts.guardedSend,
-    abi: guardedSendAbi,
-    eventName: "Sent",
-    args: { id },
-    fromBlock: block > EVENT_SEARCH_MARGIN ? block - EVENT_SEARCH_MARGIN : 0n,
-    toBlock: block + EVENT_SEARCH_MARGIN > latest.number ? latest.number : block + EVENT_SEARCH_MARGIN
+  const latest = await client.getBlock();
+  const located = missing
+    .map(({ id, row }) => ({ id, block: sentBlock(row, latest) }))
+    .sort((a, b) => Number(a.block - b.block));
+
+  const groups: { ids: bigint[]; first: bigint; last: bigint }[] = [];
+  for (const { id, block } of located) {
+    const group = groups.at(-1);
+    if (group && block - group.first + EVENT_SEARCH_MARGIN * 2n < MAX_EVENT_BLOCK_SPAN) {
+      group.ids.push(id);
+      group.last = block;
+    } else {
+      groups.push({ ids: [id], first: block, last: block });
+    }
+  }
+
+  await mapInBatches(groups, LOG_BATCH_SIZE, async ({ ids, first, last }) => {
+    const logs = await client.getContractEvents({
+      address: contracts.guardedSend,
+      abi: guardedSendAbi,
+      eventName: "Sent",
+      args: { id: ids },
+      fromBlock: first > EVENT_SEARCH_MARGIN ? first - EVENT_SEARCH_MARGIN : 0n,
+      toBlock: last + EVENT_SEARCH_MARGIN > latest.number ? latest.number : last + EVENT_SEARCH_MARGIN
+    });
+    for (const log of logs) {
+      if (typeof log.args.id !== "bigint" || typeof log.args.amount !== "bigint") continue;
+      sentEvents.set(log.args.id, { amount: log.args.amount, transactionHash: log.transactionHash });
+    }
   });
-  if (!log?.transactionHash || typeof log.args.amount !== "bigint") return undefined;
-
-  const event = { amount: log.args.amount, transactionHash: log.transactionHash };
-  sentEvents.set(id, event);
-  return event;
 }
 
 async function syncLogs(args: {
@@ -172,13 +192,17 @@ export async function readGuardedSendsFromChain(address: `0x${string}`, role: "s
     ids = Array.from({ length: Number(count) }, (_, index) => BigInt(index));
   }
 
-  const sends = await mapInBatches(ids, async (id) => ({ id, row: await readSendCached(id) }));
+  const sends = await mapInBatches(ids, READ_BATCH_SIZE, async (id) => ({ id, row: await readSendCached(id) }));
   const matching = sends.filter(({ row }) => row[role].toLowerCase() === address.toLowerCase());
   if (matching.length === 0) return [];
 
-  const latest = await client.getBlock();
-  return mapInBatches(matching, async ({ id, row }) => {
-    const event = await readSentEvent(id, row, latest).catch(() => undefined);
+  try {
+    await loadSentEvents(matching);
+  } catch (error) {
+    console.error("Sent event read failed", error);
+  }
+  return matching.map(({ id, row }) => {
+    const event = sentEvents.get(id);
     return serializePending(id, { ...row, amount: event?.amount ?? row.amount }, event?.transactionHash);
   });
 }

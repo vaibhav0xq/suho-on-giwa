@@ -137,7 +137,7 @@ const FLAGGED_STATUS = 2;
 const FINALITY_POLL_MS = 20_000;
 const FLAG_POLL_MS = 60_000;
 
-const publicClient = createPublicClient({ chain: GIWA_SEPOLIA, transport: http(GIWA_RPC_URL) });
+const publicClient = createPublicClient({ chain: GIWA_SEPOLIA, transport: http(GIWA_RPC_URL), batch: { multicall: { batchSize: 8_192 } } });
 const flashClient = createPublicClient({ chain: GIWA_SEPOLIA, transport: http(GIWA_FLASHBLOCKS_RPC_URL) });
 
 async function readTrustReport(address: `0x${string}`) {
