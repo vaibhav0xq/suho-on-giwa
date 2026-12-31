@@ -1083,7 +1083,7 @@ export default function Home() {
         if (reverted) return zeroAddress;
         throw error;
       });
-      if (owner === zeroAddress) throw new Error(`${name} was not found. Check the spelling.`);
+      if (owner === zeroAddress) throw new Error(`${name} has no active owner. Check the spelling.`);
       const address = getAddress(owner);
       return { address, label: name, reverseMatch: await readReverseMatch(address, tokenId) };
     }
@@ -1444,9 +1444,9 @@ export default function Home() {
     reasons.push(`Registry status: ${registryLabel}.`);
     reasons.push(trustReport.reportCount > 0 ? `${trustReport.reportCount} registry report${trustReport.reportCount === 1 ? "" : "s"} found.` : "No registry reports found.");
     if (account && resolvedRecipient && account.toLowerCase() === resolvedRecipient.toLowerCase()) reasons.push("Connected wallet matches recipient.");
-    if (recipientActivity.length > 0) reasons.push(`${recipientActivity.length} related guarded send${recipientActivity.length === 1 ? "" : "s"}.`);
+    if (profileActivity.length > 0) reasons.push(`${profileActivity.length} related guarded send${profileActivity.length === 1 ? "" : "s"}.`);
     return reasons;
-  }, [account, recipientActivity.length, resolvedRecipient, trustReport]);
+  }, [account, profileActivity.length, resolvedRecipient, trustReport]);
 
   const recipientNotice: { tone: "caution" | "danger"; title: string; detail: string } | undefined = recipientError
     ? { tone: "danger", title: "Recipient check failed", detail: recipientError }
@@ -1675,7 +1675,7 @@ export default function Home() {
       </div>
 
       {isLaunchingConsole ? <div className="launchwash" aria-hidden="true"><span /><b>ROUTING TO CONSOLE</b><i /></div> : null}
-      {profileOpen && resolvedRecipient && trustReport ? <RecipientDrawer resolvedRecipient={resolvedRecipient} resolvedLabel={resolvedLabel} trustReport={trustReport} riskReasons={riskReasons} recipientActivity={recipientActivity} isProfileActivityLoading={isProfileActivityLoading} now={now} onClose={() => setProfileOpen(false)} onSelectSend={setSelectedSend} /> : null}
+      {profileOpen && resolvedRecipient && trustReport ? <RecipientDrawer resolvedRecipient={resolvedRecipient} resolvedLabel={resolvedLabel} trustReport={trustReport} riskReasons={riskReasons} recipientActivity={recipientActivity} activityCount={profileActivity.length} isProfileActivityLoading={isProfileActivityLoading} now={now} onClose={() => setProfileOpen(false)} onSelectSend={setSelectedSend} /> : null}
       {selectedSend ? <SendDrawer send={selectedSend} account={account} now={now} recipientFlagged={isRecipientFlagged(selectedSend)} onClose={() => setSelectedSend(undefined)} onCancel={(id) => { void cancelSend(id); }} onClaim={(id) => { void claimSend(id); }} /> : null}
       {walletPanelOpen ? <WalletModal account={account} selectedWallet={selectedWallet} sessionLabel={sessionLabel} sessionReady={sessionReady} isSigningSession={isSigningSession} isConnectingWallet={isConnectingWallet} walletMessage={message} wallets={wallets} onClose={() => setWalletPanelOpen(false)} onConnectWallet={(wallet) => { void connectWallet(wallet); }} onReSign={() => { if (selectedWallet) void connectWallet(selectedWallet); }} onSwitchAccount={() => { void switchWalletAccount(); }} onDisconnect={clearWalletSession} /> : null}
     </>

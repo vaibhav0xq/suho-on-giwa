@@ -2845,3 +2845,29 @@ html[data-view="console"] .view--console .wb {
     grid-template-columns: 1fr;
   }
 }
+
+/* Side panels share class names with the console, so their layout is set here. */
+html[data-theme="dark"] .drawer{--surface:13 16 13}
+.drawer .drawer__head{background:var(--bg2);border-bottom:1px solid var(--line2)}
+.drawer .drawer__kicker{color:var(--safe)}
+.drawer .drawer__sub,.drawer .metric__label,.drawer .info-line__label,.drawer .verdict__label,.drawer .trow__sub,.drawer .lifecycle__step small{color:var(--muted)}
+.drawer .verdict{display:block;margin-top:0;padding:16px}
+.drawer .verdict--caution{border-color:color-mix(in srgb,var(--caution) 34%,transparent);background:color-mix(in srgb,var(--caution) 10%,transparent)}
+.drawer .verdict--danger{border-color:color-mix(in srgb,var(--risk) 38%,transparent);background:color-mix(in srgb,var(--risk) 10%,transparent)}
+.drawer .verdict--safe .verdict__name,.drawer .verdict--safe .verdict__badge{color:var(--safe)}
+.drawer .verdict--caution .verdict__name,.drawer .verdict--caution .verdict__badge{color:var(--caution)}
+.drawer .verdict--danger .verdict__name,.drawer .verdict--danger .verdict__badge{color:var(--risk)}
+.drawer .reason,.drawer .metric,.drawer .info-line{border:1px solid var(--line2)}
+.drawer .info-line{width:100%;text-align:left}
+.drawer .grid-4{grid-template-columns:repeat(2,1fr)}
+.readpath{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.readpath span{padding:6px 12px;border:1px solid var(--line2);border-radius:999px;font-size:.82rem;color:var(--ink2)}
+.readpath i{width:22px;height:1px;background:var(--line3)}
+.drawer .verdict--safe{background:color-mix(in srgb,var(--safe) 9%,transparent)}
+.drawer .pill--ok{color:var(--safe);border-color:color-mix(in srgb,var(--safe) 40%,transparent);background:color-mix(in srgb,var(--safe) 10%,transparent)}
+.drawer .pill--warn{color:var(--caution);border-color:color-mix(in srgb,var(--caution) 42%,transparent);background:color-mix(in srgb,var(--caution) 10%,transparent)}
+.drawer .pill--neutral{color:var(--ink2);border-color:var(--line3)}
+.drawer .lifecycle__step i{border-color:var(--line3);background:transparent}
+.drawer .lifecycle__step--complete i{border-color:var(--safe);background:var(--safe)}
+.drawer .lifecycle__step--active i{border-color:var(--caution);box-shadow:0 0 0 4px color-mix(in srgb,var(--caution) 18%,transparent)}
+.drawer .lifecycle__step--blocked i{border-color:var(--risk);background:var(--risk)}
