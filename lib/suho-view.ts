@@ -68,9 +68,29 @@ export function sendStatusPill(send: PendingSend) {
   return "pill pill--warn";
 }
 
-export function releaseLabel(send: PendingSend, now: number) {
+export function isOpenSend(send: PendingSend) {
+  return !send.claimed && !send.cancelled;
+}
+
+/** Same rules as GuardedSend: a flagged recipient can never claim and the sender can always cancel. */
+export function sendActions(send: PendingSend, activeAccount: string | undefined, now: number, recipientFlagged: boolean) {
+  const account = activeAccount?.toLowerCase();
+  const open = Boolean(account) && isOpenSend(send);
+  const recallOpen = Number(send.releaseAt) > now;
+  return {
+    canCancel: open && send.sender.toLowerCase() === account && (recallOpen || recipientFlagged),
+    canClaim: open && send.recipient.toLowerCase() === account && !recallOpen && !recipientFlagged
+  };
+}
+
+export function amountLabel(send: PendingSend) {
+  return send.amount > 0n ? `${formatEther(send.amount)} ETH` : "--";
+}
+
+export function releaseLabel(send: PendingSend, now: number, recipientFlagged = false) {
   if (send.claimed) return "Claimed";
   if (send.cancelled) return "Cancelled";
+  if (recipientFlagged) return "Recipient flagged";
   const remaining = Math.max(0, Number(send.releaseAt) - now);
   if (remaining > 0) return `${remaining}s recallable`;
   return "Claimable";

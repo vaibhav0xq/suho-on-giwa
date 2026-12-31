@@ -7,8 +7,8 @@ export const dynamic = "force-dynamic";
 
 function parseBlockSpan(value: string | null) {
   if (!value) return undefined;
-  const parsed = BigInt(value);
-  if (parsed <= 0n || parsed > 20_000n) throw new Error("Block span must be between 1 and 20000.");
+  const parsed = /^\d+$/.test(value) ? BigInt(value) : 0n;
+  if (parsed <= 0n || parsed > 20_000n) throw new RangeError("Block span must be between 1 and 20000.");
   return parsed;
 }
 
@@ -30,6 +30,8 @@ export async function POST(request: Request) {
       stats: after
     });
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : "Sync failed." }, { status: 400 });
+    if (error instanceof RangeError) return NextResponse.json({ error: error.message }, { status: 400 });
+    console.error("Activity sync failed", error);
+    return NextResponse.json({ error: "Could not read guarded sends from GIWA." }, { status: 502 });
   }
 }

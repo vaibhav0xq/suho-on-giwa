@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { AlertTriangle } from "lucide-react";
 import {
+  BaseError,
+  ContractFunctionRevertedError,
   createPublicClient,
   createWalletClient,
   custom,
@@ -35,7 +37,9 @@ import type {
   WalletOption
 } from "../lib/suho-types";
 import {
+  amountLabel,
   balanceLabel,
+  isOpenSend,
   isSessionFresh,
   mergeSends,
   normalizePending,
@@ -44,6 +48,7 @@ import {
   parseAmountWei,
   registryStatuses,
   releaseLabel,
+  sendActions,
   sendDirection,
   sessionAgeLabel,
   shortAddress,
@@ -128,8 +133,36 @@ function createSessionMessage(address: `0x${string}`) {
   };
 }
 
-const publicClient = createPublicClient({ chain: GIWA_SEPOLIA, transport: http(GIWA_RPC_URL) });
+const FLAGGED_STATUS = 2;
+const FINALITY_POLL_MS = 20_000;
+const FLAG_POLL_MS = 60_000;
+
+const publicClient = createPublicClient({ chain: GIWA_SEPOLIA, transport: http(GIWA_RPC_URL), batch: { multicall: { batchSize: 8_192 } } });
 const flashClient = createPublicClient({ chain: GIWA_SEPOLIA, transport: http(GIWA_FLASHBLOCKS_RPC_URL) });
+
+async function readTrustReport(address: `0x${string}`) {
+  return normalizeTrustReport(await publicClient.readContract({
+    address: contracts.trustOracle,
+    abi: trustOracleAbi,
+    functionName: "check",
+    args: [address]
+  }));
+}
+
+/** True when the owner's own active up.id is this name. Undefined when the registry could not be read. */
+async function readReverseMatch(owner: `0x${string}`, tokenId: bigint) {
+  try {
+    const registry = { address: contracts.upIdRegistry, abi: upIdRegistryAbi } as const;
+    if (!(await publicClient.readContract({ ...registry, functionName: "hasActiveName", args: [owner] }))) return false;
+    return (await publicClient.readContract({ ...registry, functionName: "ownedTokenId", args: [owner] })) === tokenId;
+  } catch {
+    return undefined;
+  }
+}
+
+function errorLine(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message.split("\n")[0] || fallback : fallback;
+}
 
 function walletLabel(provider: EthereumProvider) {
   if (provider.isMetaMask) return "MetaMask";
@@ -175,6 +208,7 @@ export default function Home() {
   const [recipientInput, setRecipientInput] = useState("");
   const [resolvedRecipient, setResolvedRecipient] = useState<`0x${string}` | undefined>();
   const [resolvedLabel, setResolvedLabel] = useState<string | undefined>();
+  const [reverseMatch, setReverseMatch] = useState<boolean | undefined>();
   const [trustReport, setTrustReport] = useState<TrustReport | undefined>();
   const [profileOpen, setProfileOpen] = useState(false);
   const [selectedSend, setSelectedSend] = useState<PendingSend | undefined>();
@@ -187,6 +221,8 @@ export default function Home() {
   const [reportAcknowledged, setReportAcknowledged] = useState(false);
   const [pendingSends, setPendingSends] = useState<PendingSend[]>([]);
   const [incomingSends, setIncomingSends] = useState<PendingSend[]>([]);
+  const [incomingFailed, setIncomingFailed] = useState(false);
+  const [flaggedRecipients, setFlaggedRecipients] = useState<ReadonlySet<string>>(new Set());
   const [sendHistory, setSendHistory] = useState<PendingSend[]>([]);
   const [profileActivity, setProfileActivity] = useState<PendingSend[]>([]);
   const [isProfileActivityLoading, setIsProfileActivityLoading] = useState(false);
@@ -200,6 +236,7 @@ export default function Home() {
   const [routeStation, setRouteStation] = useState(0);
   const [view, setView] = useState<"intro" | "console">(() => getInitialView());
   const [isLaunchingConsole, setIsLaunchingConsole] = useState(false);
+  const finalityWatch = useRef(0);
   const fieldStateRef = useRef({ activeStation: 0, view: "intro" as "intro" | "console" });
 
   useEffect(() => {
@@ -785,8 +822,10 @@ export default function Home() {
       const response = await fetch(`/api/pending-sends?address=${recipient}&role=recipient&includeClosed=true`, { cache: "no-store" });
       const payload = (await response.json()) as PendingSendResponse;
       if (!response.ok) throw new Error(payload.error ?? "Incoming refresh failed.");
+      if (payload.syncWarning && !payload.rows?.length) throw new Error(payload.syncWarning);
       const rows = (payload.rows ?? []).map(normalizePendingJson);
-      setIncomingSends(rows.filter((row) => !row.claimed && !row.cancelled));
+      setIncomingFailed(false);
+      setIncomingSends(rows.filter(isOpenSend));
       setSendHistory((current) => {
         const merged = [...current, ...rows.filter((row) => row.claimed || row.cancelled)];
         return [...new Map(merged.map((row) => [row.id.toString(), row])).values()].sort((a, b) => Number(b.id - a.id));
@@ -794,7 +833,8 @@ export default function Home() {
       if (!options.silent) setMessage(rows.length > 0 ? `Loaded ${rows.length} incoming guarded send${rows.length === 1 ? "" : "s"}.` : "No incoming guarded sends for this wallet.");
       return rows;
     } catch (error) {
-      if (!options.silent) setMessage(error instanceof Error ? error.message.split("\n")[0] ?? "Incoming refresh failed." : "Incoming refresh failed.");
+      setIncomingFailed(true);
+      if (!options.silent) setMessage(errorLine(error, "Incoming refresh failed."));
       return [] as PendingSend[];
     }
   }, []);
@@ -847,6 +887,33 @@ export default function Home() {
     void refreshPending(account, { silent: true });
     void refreshIncoming(account, { silent: true });
   }, [account, refreshIncoming, refreshPending]);
+
+  // A recipient can be flagged after a send was opened, which freezes the claim and reopens cancel.
+  useEffect(() => {
+    const recipients = [...new Set([...pendingSends, ...incomingSends].map((send) => send.recipient))];
+    if (selectedSend && isOpenSend(selectedSend) && !recipients.includes(selectedSend.recipient)) recipients.push(selectedSend.recipient);
+    if (recipients.length === 0) return;
+
+    let cancelled = false;
+    const readFlags = async () => {
+      const flags = await Promise.all(recipients.map(async (recipient) => {
+        const status = await publicClient.readContract({
+          address: contracts.suhoRegistry,
+          abi: registryAbi,
+          functionName: "statusOf",
+          args: [recipient]
+        }).catch(() => undefined);
+        return status?.[0] === FLAGGED_STATUS ? [recipient.toLowerCase()] : [];
+      }));
+      if (!cancelled) setFlaggedRecipients(new Set(flags.flat()));
+    };
+    void readFlags();
+    const id = window.setInterval(() => { void readFlags(); }, FLAG_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [incomingSends, pendingSends, selectedSend]);
 
   const switchNetwork = useCallback(async (targetProvider?: EthereumProvider) => {
     const activeProvider = targetProvider ?? provider;
@@ -996,20 +1063,29 @@ export default function Home() {
     }
   }, [account, connect, selectedWallet, signSession, signedSession]);
 
-  const resolveRecipient = useCallback(async (value: string): Promise<{ address: `0x${string}`; label?: string }> => {
+  const resolveRecipient = useCallback(async (value: string): Promise<{ address: `0x${string}`; label?: string; reverseMatch?: boolean | undefined }> => {
     const trimmed = value.trim();
-    if (isAddress(trimmed)) return { address: getAddress(trimmed) };
+    if (isAddress(trimmed)) {
+      if (trimmed === zeroAddress) throw new Error("This is the zero address. Funds sent there are lost.");
+      return { address: getAddress(trimmed) };
+    }
 
-    if (trimmed.endsWith(".up.id")) {
-      const label = trimmed.slice(0, -6);
-      const tokenId = BigInt(labelhash(label));
-      const owner = (await publicClient.readContract({
+    const name = trimmed.toLowerCase();
+    if (name.length > 6 && name.endsWith(".up.id")) {
+      const tokenId = BigInt(labelhash(name.slice(0, -6)));
+      const owner = await publicClient.readContract({
         address: contracts.upIdRegistry,
         abi: upIdRegistryAbi,
         functionName: "ownerOf",
         args: [tokenId]
-      })) as `0x${string}`;
-      return { address: getAddress(owner), label: trimmed };
+      }).catch((error: unknown) => {
+        const reverted = error instanceof BaseError && error.walk((cause) => cause instanceof ContractFunctionRevertedError);
+        if (reverted) return zeroAddress;
+        throw error;
+      });
+      if (owner === zeroAddress) throw new Error(`${name} has no active owner. Check the spelling.`);
+      const address = getAddress(owner);
+      return { address, label: name, reverseMatch: await readReverseMatch(address, tokenId) };
     }
 
     throw new Error("Enter a GIWA address or an active name ending in .up.id.");
@@ -1022,19 +1098,15 @@ export default function Home() {
     setTxStage("idle");
     try {
       const resolved = await resolveRecipient(recipientInput);
-      const raw = await publicClient.readContract({
-        address: contracts.trustOracle,
-        abi: trustOracleAbi,
-        functionName: "check",
-        args: [resolved.address]
-      });
+      const report = await readTrustReport(resolved.address);
       setResolvedRecipient(resolved.address);
       setResolvedLabel(resolved.label);
-      setTrustReport(normalizeTrustReport(raw));
+      setReverseMatch(resolved.reverseMatch);
+      setTrustReport(report);
       setRecipientError(undefined);
       setMessage("Recipient checked.");
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : "Trust check failed.";
+      const errorMessage = error instanceof BaseError ? "Could not read GIWA right now. Try again." : errorLine(error, "Trust check failed.");
       setTrustReport(undefined);
       setResolvedRecipient(undefined);
       setResolvedLabel(undefined);
@@ -1045,7 +1117,29 @@ export default function Home() {
     }
   }, [recipientInput, resolveRecipient]);
 
+  useEffect(() => {
+    const watch = finalityWatch;
+    return () => {
+      watch.current += 1;
+    };
+  }, []);
+
+  // Final means the block is finalized on GIWA. It takes minutes, so it runs beside the page.
+  const watchFinality = useCallback(async (blockNumber: bigint, watch: number) => {
+    while (finalityWatch.current === watch) {
+      const finalized = await publicClient.getBlock({ blockTag: "finalized" }).catch(() => undefined);
+      if (finalityWatch.current !== watch) return;
+      if (finalized && finalized.number >= blockNumber) {
+        setTxStage("final");
+        return;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, FINALITY_POLL_MS));
+    }
+  }, []);
+
   const trackTx = useCallback(async (hash: `0x${string}`) => {
+    finalityWatch.current += 1;
+    const watch = finalityWatch.current;
     setTxHash(hash);
     setTxStage("submitted");
     setMessage("Wallet signed. Waiting for GIWA receipt.");
@@ -1059,13 +1153,11 @@ export default function Home() {
       await new Promise((resolve) => window.setTimeout(resolve, 120));
     }
     const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    if (receipt.status === "reverted") throw new Error("Transaction failed on GIWA. Only the network fee was spent.");
     setTxStage("included");
-    setMessage(`Included in block ${receipt.blockNumber}. Activity will refresh shortly.`);
-    window.setTimeout(() => {
-      setTxStage("final");
-      setMessage("Guarded send recorded.");
-    }, 500);
-  }, []);
+    setMessage(`Included in block ${receipt.blockNumber}.`);
+    void watchFinality(receipt.blockNumber, watch);
+  }, [watchFinality]);
 
   const guardedSend = useCallback(async () => {
     if (!walletClient || !account) return connect();
@@ -1088,7 +1180,12 @@ export default function Home() {
       return;
     }
     try {
+      setTxHash(undefined);
       setTxStage("submitted");
+      setMessage("Checking recipient again before sending.");
+      const report = await readTrustReport(resolvedRecipient);
+      setTrustReport(report);
+      if (verdictCopy[report.verdict]?.tone === "danger") throw new Error("Recipient is flagged. Nothing was sent.");
       setMessage("Confirm guarded send in wallet.");
       const hash = await walletClient.writeContract({
         address: contracts.guardedSend,
@@ -1230,11 +1327,14 @@ export default function Home() {
   const amountExceedsBalance = Boolean(amountWei && nativeBalance !== undefined && amountWei >= nativeBalance);
   const isSelfSend = Boolean(account && resolvedRecipient && account.toLowerCase() === resolvedRecipient.toLowerCase());
   const sessionReady = Boolean(account && isSessionFresh(signedSession, now * 1000) && signedSession?.address.toLowerCase() === account.toLowerCase());
-  const sendInFlight = txStage === "submitted" || txStage === "preconfirmed" || txStage === "included";
+  const sendInFlight = txStage === "submitted" || txStage === "preconfirmed";
+  const recipientBlocked = Boolean(trustReport && verdictCopy[trustReport.verdict]?.tone === "danger");
   const sendNeedsSession = !account || !sessionReady;
-  const sendBlocked = !resolvedRecipient || isSelfSend || !amountReady || amountExceedsBalance || Boolean(account && !chainOk) || sendInFlight;
+  const sendBlocked = !resolvedRecipient || recipientBlocked || isSelfSend || !amountReady || amountExceedsBalance || Boolean(account && !chainOk) || sendInFlight;
   const sendBlockReason = !resolvedRecipient
     ? "Check a recipient first."
+    : recipientBlocked
+      ? "Recipient is flagged. Sending is blocked."
     : isSelfSend
       ? "Use a different recipient wallet."
       : !amountReady
@@ -1252,6 +1352,8 @@ export default function Home() {
                   : "Ready to send guarded.";
   const guardedSendCta = sendInFlight
     ? "SENDING"
+    : recipientBlocked
+      ? "RECIPIENT BLOCKED"
     : sendNeedsSession && !sendBlocked
       ? (!account ? "CONNECT WALLET TO SEND" : "SIGN SESSION TO SEND")
       : "RELEASE INTO GUARDED ROUTE";
@@ -1269,8 +1371,8 @@ export default function Home() {
   const identityToneClass = trustReport ? (trustReport.dojangVerified ? "ok" : "rk") : "";
   const registryToneClass = trustReport ? (trustReport.registryStatus === 0 || trustReport.registryStatus === 3 ? "ok" : trustReport.registryStatus === 1 ? "wn" : "rk") : "";
   const verdictToneClass = trustReport ? (trustTone === "safe" ? "ok" : trustTone === "caution" ? "wn" : "rk") : "";
-  const reverseMatchCopy = trustReport ? (resolvedLabel ? "MATCH" : "ADDRESS CHECK") : "Pending";
-  const reverseMatchToneClass = trustReport && resolvedLabel ? "ok" : "";
+  const reverseMatchCopy = !trustReport ? "Pending" : !resolvedLabel ? "ADDRESS CHECK" : reverseMatch === undefined ? "NOT CHECKED" : reverseMatch ? "MATCH" : "NO MATCH";
+  const reverseMatchToneClass = trustReport && resolvedLabel && reverseMatch !== undefined ? (reverseMatch ? "ok" : "wn") : "";
   const attesterSourceCopy = trustReport ? (trustReport.dojangVerified ? "DOJANG - VERIFIED" : "DOJANG - UNVERIFIED") : "Awaiting reading";
   const resolvedNameCopy = resolvedLabel ?? (trustReport ? "Address input" : "Not resolved");
   const verdictStatusCopy = trustReport ? (trustTone === "safe" ? "INSIDE TOLERANCE" : trustTone === "caution" ? "REVIEW BEFORE SEND" : "BLOCKED BY READING") : "Pending reading";
@@ -1302,6 +1404,8 @@ export default function Home() {
 
   const activityEmptyCopy = !account
     ? "Connect and sign a wallet to read activity."
+    : incomingFailed && (activityTab === "incoming" || activityTab === "all")
+      ? "Could not read incoming sends. Press refresh to try again."
     : activityTab === "active"
       ? "No active sent guarded sends."
       : activityTab === "incoming"
@@ -1320,9 +1424,13 @@ export default function Home() {
     .sort((a, b) => Number(b.id - a.id)), [account, pendingSends]);
   const latestRecallSend = activeSentSends[0];
   const latestRecallRemaining = latestRecallSend ? Math.max(0, Number(latestRecallSend.releaseAt) - now) : 0;
-  const latestRecallCanCancel = Boolean(latestRecallSend && latestRecallRemaining > 0);
+  const isRecipientFlagged = (send: PendingSend) => flaggedRecipients.has(send.recipient.toLowerCase());
+  const latestRecallFlagged = Boolean(latestRecallSend && isRecipientFlagged(latestRecallSend));
+  const latestRecallCanCancel = Boolean(latestRecallSend && sendActions(latestRecallSend, account, now, latestRecallFlagged).canCancel);
   const latestRecallStatus = latestRecallSend
-    ? latestRecallCanCancel
+    ? latestRecallFlagged
+      ? "Recipient is flagged. You can take the funds back any time."
+      : latestRecallCanCancel
       ? `Recall window open - ${releaseLabel(latestRecallSend, now)}.`
       : "Recall window ended - recipient can claim."
     : "";
@@ -1336,9 +1444,9 @@ export default function Home() {
     reasons.push(`Registry status: ${registryLabel}.`);
     reasons.push(trustReport.reportCount > 0 ? `${trustReport.reportCount} registry report${trustReport.reportCount === 1 ? "" : "s"} found.` : "No registry reports found.");
     if (account && resolvedRecipient && account.toLowerCase() === resolvedRecipient.toLowerCase()) reasons.push("Connected wallet matches recipient.");
-    if (recipientActivity.length > 0) reasons.push(`${recipientActivity.length} related guarded send${recipientActivity.length === 1 ? "" : "s"}.`);
+    if (profileActivity.length > 0) reasons.push(`${profileActivity.length} related guarded send${profileActivity.length === 1 ? "" : "s"}.`);
     return reasons;
-  }, [account, recipientActivity.length, resolvedRecipient, trustReport]);
+  }, [account, profileActivity.length, resolvedRecipient, trustReport]);
 
   const recipientNotice: { tone: "caution" | "danger"; title: string; detail: string } | undefined = recipientError
     ? { tone: "danger", title: "Recipient check failed", detail: recipientError }
@@ -1369,7 +1477,7 @@ export default function Home() {
     { key: "submitted", label: "Submitted", detail: "Wallet signed" },
     { key: "preconfirmed", label: "Preconfirmed", detail: "Early receipt observed" },
     { key: "included", label: "Included", detail: "Included on GIWA" },
-    { key: "final", label: "Final", detail: "Complete" }
+    { key: "final", label: "Final", detail: "Finalized on GIWA" }
   ];
 
   // ---- Route stations ----
@@ -1539,7 +1647,7 @@ export default function Home() {
             <span className="viewtag">Console</span>
             <div className="cstatus"><span className="s"><span className="d" />GIWA - <b>91342</b></span><span className="s"><span className="d" />Flashblocks <b>ONLINE</b></span></div>
             <span className="sp" />
-            <div className="btns"><button className="back-link" onClick={backToIntro}><span aria-hidden="true">{"\u2190"}</span><span className="bk-tx">Back to Assay overview</span></button><button className="tbtn" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"} title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}><span className="theme-icon" aria-hidden="true" /></button><button className={"wal " + walletStatusClass} onClick={() => { void connect(); }}><span className="d" /><span className="wal-tx">{walletStatusCopy}</span></button></div>
+            <div className="btns"><button className="back-link" onClick={backToIntro} aria-label="Back to Assay overview"><span aria-hidden="true">{"\u2190"}</span><span className="bk-tx">Back to Assay overview</span></button><button className="tbtn" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"} title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}><span className="theme-icon" aria-hidden="true" /></button><button className={"wal " + walletStatusClass} onClick={() => { void connect(); }} aria-label={account ? "Wallet " + walletStatusCopy : "Connect wallet"}><span className="d" /><span className="wal-tx">{walletStatusCopy}</span><span className="wal-sm">{account ? shortAddress(account) : "CONNECT"}</span></button></div>
           </div>
         </header>
 
@@ -1553,13 +1661,13 @@ export default function Home() {
 
           <div className="wb">
             <div className="wbcol">
-              <section className="pnl" id="p-assay"><div className="pnl__h"><span className="t">Recipient assay</span><span className="g" /><span className="st" style={{ color: "var(--safe)" }}>LIVE</span></div><div className="pnl__b"><div className="wblbl">Recipient - address or up.id</div><div className="cin"><span className="tag">TO</span><input value={recipientInput} onChange={(event) => { setRecipientInput(event.target.value); setResolvedRecipient(undefined); setResolvedLabel(undefined); setTrustReport(undefined); setProfileOpen(false); setRecipientError(undefined); }} onKeyDown={(event) => { if (event.key === "Enter") void checkRecipient(); }} placeholder="merchant.up.id" spellCheck={false} /><button onClick={() => { void checkRecipient(); }} disabled={isChecking}>{isChecking ? "MEASURING" : "MEASURE"}</button></div>{recipientError ? <div className="recipient-notice danger"><b>Recipient check failed</b><span>{recipientError}</span></div> : null}<div className="cgrid2" style={{ marginTop: 16 }}><div><div className="crow"><span className="k">Resolved</span><span className="v">{resolvedRecipient ? shortAddress(resolvedRecipient) : "Awaiting sample"}</span></div><div className="crow"><span className="k">up.id</span><span className={"v " + (resolvedLabel ? "ok" : "")}>{resolvedNameCopy}</span></div><div className="crow"><span className="k">Reverse match</span><span className={"v " + reverseMatchToneClass}>{reverseMatchCopy}</span></div>{trustReport ? <button className="detail-link" onClick={() => setProfileOpen(true)}>OPEN RECIPIENT RECORD</button> : null}</div><div><div className="crow"><span className="k">Attester / source</span><span className={"v " + identityToneClass}>{attesterSourceCopy}</span></div><div className="crow"><span className="k">Last seen</span><span className="v">{trustReport ? trustReport.reportCount + " reports" : "No reading yet"}</span></div><div className="crow"><span className="k">Route</span><span className="v">RECIPIENT &rarr; FINAL</span></div></div></div></div></section>
+              <section className="pnl" id="p-assay"><div className="pnl__h"><span className="t">Recipient assay</span><span className="g" /><span className="st" style={{ color: "var(--safe)" }}>LIVE</span></div><div className="pnl__b"><div className="wblbl">Recipient - address or up.id</div><div className="cin"><span className="tag">TO</span><input value={recipientInput} onChange={(event) => { setRecipientInput(event.target.value); setResolvedRecipient(undefined); setResolvedLabel(undefined); setTrustReport(undefined); setProfileOpen(false); setRecipientError(undefined); }} onKeyDown={(event) => { if (event.key === "Enter") void checkRecipient(); }} placeholder="merchant.up.id" spellCheck={false} /><button onClick={() => { void checkRecipient(); }} disabled={isChecking}>{isChecking ? "MEASURING" : "MEASURE"}</button></div>{recipientError ? <div className="recipient-notice danger"><b>Recipient check failed</b><span>{recipientError}</span></div> : null}<div className="cgrid2" style={{ marginTop: 16 }}><div><div className="crow"><span className="k">Resolved</span><span className="v">{resolvedRecipient ? shortAddress(resolvedRecipient) : "Awaiting sample"}</span></div><div className="crow"><span className="k">up.id</span><span className={"v " + (resolvedLabel ? "ok" : "")}>{resolvedNameCopy}</span></div><div className="crow"><span className="k">Reverse match</span><span className={"v " + reverseMatchToneClass}>{reverseMatchCopy}</span></div>{trustReport ? <button className="detail-link" onClick={() => setProfileOpen(true)}>OPEN RECIPIENT RECORD</button> : null}</div><div><div className="crow"><span className="k">Attester / source</span><span className={"v " + identityToneClass}>{attesterSourceCopy}</span></div><div className="crow"><span className="k">Risk reports</span><span className="v">{trustReport ? trustReport.reportCount : "No reading yet"}</span></div><div className="crow"><span className="k">Route</span><span className="v">RECIPIENT &rarr; FINAL</span></div></div></div></div></section>
               <section className="pnl" id="p-registry"><div className="pnl__h"><span className="t">Registry verdict</span><span className="g" /><span className="st">SUHOREGISTRY</span></div><div className="pnl__b"><div className={"verdict " + verdictPanelClass}><div className="vv">{trustReport ? verdictCopy[trustReport.verdict]?.name.toUpperCase() ?? "SAFE" : "-"}</div><div className="vx">{trustReport ? (verdictCopy[trustReport.verdict]?.text ?? "Measured recipient.") : "Measure a recipient to resolve identity, registry, and tolerance."}</div></div>{recipientNotice ? <div className={"recipient-notice " + recipientNotice.tone}><b>{recipientNotice.title}</b><span>{recipientNotice.detail}</span></div> : null}<div className="cgrid2" style={{ marginTop: 14 }}><div><div className="crow"><span className="k">Identity</span><span className={"v " + identityToneClass}>{trustReport ? (trustReport.dojangVerified ? "DOJANG - VERIFIED" : "UNVERIFIED") : "-"}</span></div><div className="crow"><span className="k">Registry</span><span className={"v " + registryToneClass}>{trustReport ? (registryStatuses[trustReport.registryStatus] ?? "Unknown") : "-"}</span></div></div><div><div className="crow"><span className="k">Reports</span><span className="v">{trustReport?.reportCount ?? 0}</span></div><div className="crow"><span className="k">Verdict</span><span className={"v " + verdictToneClass}>{verdictStatusCopy}</span></div></div></div><div className="creport"><div className="h">Recipient looks wrong? Report risk</div><div className="crep-row"><input value={evidence} onChange={(event) => { setEvidence(event.target.value); setReportAcknowledged(false); }} placeholder="https://... public evidence URI" spellCheck={false} /><button onClick={() => { void reportRecipient(); }} disabled={!reportReady}>REPORT</button></div><label className="crep-check"><input type="checkbox" checked={reportCanAcknowledge && reportAcknowledged} disabled={!reportCanAcknowledge} onChange={(event) => setReportAcknowledged(event.target.checked)} /><span>I checked this recipient and the public evidence. Reporting stakes ETH into SuhoRegistry.</span></label><div className={"crep-hint " + (reportReady ? "ok" : "")}>{reportBlockReason}</div></div></div></section>
-              <section className="pnl" id="p-guard"><div className="pnl__h"><span className="t">Guarded send</span><span className="g" /><span className="st" style={{ color: sendBlocked ? "var(--caution)" : "var(--safe)" }}>{sendBlocked ? "WAITING" : "RECIPIENT CHECKED"}</span></div><div className="pnl__b"><div className="wblbl">Release amount / max {balanceLabel(nativeBalance)}</div><div className="camt"><input value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="0.25" spellCheck={false} /><span className="u">ETH</span></div><div className="crow" style={{ marginTop: 12 }}><span className="k">Balance</span><span className="v">{isBalanceLoading ? "Reading" : balanceLabel(nativeBalance)}</span></div><div className="crecall"><div className="dial" /><div className="dialc">10:00</div><p>{sendBlockReason} Funds stay recallable for 10 minutes.</p></div>{latestRecallSend ? <div className="recallbox"><div><span className="k">Active recall route</span><b>{shortAddress(latestRecallSend.recipient)} - {formatEther(latestRecallSend.amount)} ETH</b><p>{latestRecallStatus}</p></div><div className="actions">{latestRecallCanCancel ? <button className="rbtn dn" onClick={() => { void cancelSend(latestRecallSend.id); }}>CANCEL SEND</button> : null}<button className="rbtn" onClick={() => setSelectedSend(latestRecallSend)}>DETAIL</button></div></div> : null}<button className="crelease" onClick={() => { void guardedSend(); }} disabled={sendBlocked}>{guardedSendCta}</button></div></section>
+              <section className="pnl" id="p-guard"><div className="pnl__h"><span className="t">Guarded send</span><span className="g" /><span className="st" style={{ color: recipientBlocked ? "var(--risk)" : sendBlocked ? "var(--caution)" : "var(--safe)" }}>{recipientBlocked ? "BLOCKED" : sendBlocked ? "WAITING" : "RECIPIENT CHECKED"}</span></div><div className="pnl__b"><div className="wblbl">Release amount / max {balanceLabel(nativeBalance)}</div><div className="camt"><input value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="0.25" spellCheck={false} /><span className="u">ETH</span></div><div className="crow" style={{ marginTop: 12 }}><span className="k">Balance</span><span className="v">{isBalanceLoading ? "Reading" : balanceLabel(nativeBalance)}</span></div><div className="crecall"><div className="dial" /><div className="dialc">10:00</div><p>{sendBlockReason}{recipientBlocked ? "" : " Funds stay recallable for 10 minutes."}</p></div>{latestRecallSend ? <div className="recallbox"><div><span className="k">Active recall route</span><b>{shortAddress(latestRecallSend.recipient)} - {formatEther(latestRecallSend.amount)} ETH</b><p>{latestRecallStatus}</p></div><div className="actions">{latestRecallCanCancel ? <button className="rbtn dn" onClick={() => { void cancelSend(latestRecallSend.id); }}>CANCEL SEND</button> : null}<button className="rbtn" onClick={() => setSelectedSend(latestRecallSend)}>DETAIL</button></div></div> : null}<button className="crelease" onClick={() => { void guardedSend(); }} disabled={sendBlocked}>{guardedSendCta}</button>{txStage === "error" ? <div className="recipient-notice danger" role="alert"><b>Not completed</b><span>{message}</span></div> : null}</div></section>
             </div>
             <div className="wbcol">
-              <section className="pnl" id="p-settle"><div className="pnl__h"><span className="t">Settlement</span><span className="g" /><span className="st" style={{ color: settlementStarted ? "var(--safe)" : "var(--muted)" }}>{settlementStarted ? currentStageLabel.toUpperCase() : "WAITING"}</span></div><div className="pnl__b">{timelineSteps.map((step, index) => <div key={"c-" + step.key} className={"cstep " + (activeStage > index ? "done" : activeStage === index ? "cur" : "")}><span className="n">{activeStage > index ? "\u2713" : index + 1}</span><div style={{ flex: 1 }}><div className="nm">{step.label}</div><div className="ds">{step.detail}</div></div></div>)}<div className={settlementStarted ? "cwarn" : "cwarn cwarn--idle"}>{settlementStarted ? "PRECONFIRMED IS PROVISIONAL. WAIT FOR FINALITY." : "Settlement activates only after a real guarded send is signed and submitted."}</div></div></section>
-              <section className="pnl" id="p-ledger"><div className="pnl__h"><span className="t">Activity ledger</span><span className="g" /><span className="st">{activityRows.length} READINGS</span></div><div className="ctabs">{activityTabs.map((tab) => <button key={"ct-" + tab.id} className={tab.id === activityTab ? "on" : ""} onClick={() => setActivityTab(tab.id)}>{tab.label.toUpperCase()} <b>{tab.count}</b></button>)}</div><div className="pnl__b pad0">{visibleActivityRows.length === 0 ? <div className="empty" style={{ padding: 18 }}>{activityEmptyCopy}</div> : visibleActivityRows.map(({ send }) => { const direction = sendDirection(send, account); const remaining = Math.max(0, Number(send.releaseAt) - now); const canCancel = direction === "Sent" && !send.claimed && !send.cancelled && remaining > 0; const canClaim = direction === "Incoming" && !send.claimed && !send.cancelled && remaining === 0; return <div key={"c-row-" + send.id.toString()} className="clog" onClick={() => setSelectedSend(send)}><span className={"rgly " + (direction === "Sent" ? "out" : "in")} /><div><div className="rt">{shortAddress(direction === "Sent" ? send.recipient : send.sender)}</div><div className="sb">{direction.toUpperCase()}</div></div><div className="a">{formatEther(send.amount)} ETH</div><div className="rbtns"><span className="tp warn">{releaseLabel(send, now)}</span>{canCancel ? <button className="rbtn dn" onClick={(event) => { event.stopPropagation(); void cancelSend(send.id); }}>CANCEL</button> : null}{canClaim ? <button className="rbtn sf" onClick={(event) => { event.stopPropagation(); void claimSend(send.id); }}>CLAIM</button> : null}</div></div>; })}</div></section>
+              <section className="pnl" id="p-settle"><div className="pnl__h"><span className="t">Settlement</span><span className="g" /><span className="st" style={{ color: txStage === "error" ? "var(--risk)" : settlementStarted ? "var(--safe)" : "var(--muted)" }}>{txStage === "error" ? "FAILED" : settlementStarted ? currentStageLabel.toUpperCase() : "WAITING"}</span></div><div className="pnl__b">{timelineSteps.map((step, index) => <div key={"c-" + step.key} className={"cstep " + (activeStage > index ? "done" : activeStage === index ? "cur" : "")}><span className="n">{activeStage > index ? "\u2713" : index + 1}</span><div style={{ flex: 1 }}><div className="nm">{step.label}</div><div className="ds">{step.detail}</div></div></div>)}<div className={"cwarn" + (txStage === "final" ? " cwarn--ok" : settlementStarted || txStage === "error" ? "" : " cwarn--idle")}>{txStage === "error" ? message : txStage === "final" ? "FINAL ON GIWA." : txStage === "included" ? "INCLUDED ON GIWA. FINALITY CAN TAKE A WHILE." : settlementStarted ? "PRECONFIRMED IS PROVISIONAL. WAIT FOR FINALITY." : "Settlement activates only after a real guarded send is signed and submitted."}</div></div></section>
+              <section className="pnl" id="p-ledger"><div className="pnl__h"><span className="t">Activity ledger</span><span className="g" /><span className="st">{activityRows.length} {activityRows.length === 1 ? "READING" : "READINGS"}</span>{account ? <button className="rbtn ledger-refresh" disabled={isRefreshingPending} onClick={() => { void refreshPending(account, { silent: true }); void refreshIncoming(account, { silent: true }); }}>{isRefreshingPending ? "READING" : "REFRESH"}</button> : null}</div><div className="ctabs">{activityTabs.map((tab) => <button key={"ct-" + tab.id} className={tab.id === activityTab ? "on" : ""} onClick={() => setActivityTab(tab.id)}>{tab.label.toUpperCase()} <b>{tab.count}</b></button>)}</div><div className="pnl__b pad0">{visibleActivityRows.length === 0 ? <div className="empty" style={{ padding: 18 }}>{activityEmptyCopy}</div> : visibleActivityRows.map(({ send }) => { const direction = sendDirection(send, account); const flagged = isRecipientFlagged(send); const { canCancel, canClaim } = sendActions(send, account, now, flagged); return <div key={"c-row-" + send.id.toString()} className="clog" onClick={() => setSelectedSend(send)}><span className={"rgly " + (direction === "Sent" ? "out" : "in")} /><div><div className="rt">{shortAddress(direction === "Sent" ? send.recipient : send.sender)}</div><div className="sb">{direction.toUpperCase()}<span className="sb-amount">{amountLabel(send)}</span></div></div><div className="a">{amountLabel(send)}</div><div className="rbtns"><span className={"tp " + (isOpenSend(send) ? "warn" : send.claimed ? "ok" : "")}>{releaseLabel(send, now, flagged)}</span>{canCancel ? <button className="rbtn dn" onClick={(event) => { event.stopPropagation(); void cancelSend(send.id); }}>CANCEL</button> : null}{canClaim ? <button className="rbtn sf" onClick={(event) => { event.stopPropagation(); void claimSend(send.id); }}>CLAIM</button> : null}</div></div>; })}</div></section>
             </div>
           </div>
           <section className="pnl" id="p-proto" style={{ marginTop: 18 }}><div className="pnl__h"><span className="t">Protocol - GIWA Sepolia</span><span className="g" /><span className="st" style={{ color: "var(--safe)" }}>ON-CHAIN</span></div><div className="pnl__b pad0"><div className="protogrid"><div className="kv"><span className="k">Chain</span><span className="v">91342</span></div><div className="kv"><span className="k">Trust oracle</span><span className="v">{shortAddress(contracts.trustOracle)}</span></div><div className="kv"><span className="k">Guarded send</span><span className="v">{shortAddress(contracts.guardedSend)}</span></div><div className="kv"><span className="k">Registry</span><span className="v">{shortAddress(contracts.suhoRegistry)}</span></div><div className="kv"><span className="k">EAS</span><span className="v">{"GIWA EAS"}</span></div><div className="kv"><span className="k">Settlement</span><span className="v">FLASHBLOCKS</span></div></div></div></section>
@@ -1567,8 +1675,8 @@ export default function Home() {
       </div>
 
       {isLaunchingConsole ? <div className="launchwash" aria-hidden="true"><span /><b>ROUTING TO CONSOLE</b><i /></div> : null}
-      {profileOpen && resolvedRecipient && trustReport ? <RecipientDrawer resolvedRecipient={resolvedRecipient} resolvedLabel={resolvedLabel} trustReport={trustReport} riskReasons={riskReasons} recipientActivity={recipientActivity} isProfileActivityLoading={isProfileActivityLoading} now={now} onClose={() => setProfileOpen(false)} onSelectSend={setSelectedSend} /> : null}
-      {selectedSend ? <SendDrawer send={selectedSend} account={account} now={now} onClose={() => setSelectedSend(undefined)} onCancel={(id) => { void cancelSend(id); }} onClaim={(id) => { void claimSend(id); }} /> : null}
+      {profileOpen && resolvedRecipient && trustReport ? <RecipientDrawer resolvedRecipient={resolvedRecipient} resolvedLabel={resolvedLabel} trustReport={trustReport} riskReasons={riskReasons} recipientActivity={recipientActivity} activityCount={profileActivity.length} isProfileActivityLoading={isProfileActivityLoading} now={now} onClose={() => setProfileOpen(false)} onSelectSend={setSelectedSend} /> : null}
+      {selectedSend ? <SendDrawer send={selectedSend} account={account} now={now} recipientFlagged={isRecipientFlagged(selectedSend)} onClose={() => setSelectedSend(undefined)} onCancel={(id) => { void cancelSend(id); }} onClaim={(id) => { void claimSend(id); }} /> : null}
       {walletPanelOpen ? <WalletModal account={account} selectedWallet={selectedWallet} sessionLabel={sessionLabel} sessionReady={sessionReady} isSigningSession={isSigningSession} isConnectingWallet={isConnectingWallet} walletMessage={message} wallets={wallets} onClose={() => setWalletPanelOpen(false)} onConnectWallet={(wallet) => { void connectWallet(wallet); }} onReSign={() => { if (selectedWallet) void connectWallet(selectedWallet); }} onSwitchAccount={() => { void switchWalletAccount(); }} onDisconnect={clearWalletSession} /> : null}
     </>
   );

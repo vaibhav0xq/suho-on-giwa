@@ -4,10 +4,21 @@ import { contracts, guardedSendAbi } from "./app-contracts";
 import { upsertGuardedSends } from "./activity-index";
 import { GIWA_RPC_URL, GIWA_SEPOLIA } from "./giwa";
 
-const client = createPublicClient({ chain: GIWA_SEPOLIA, transport: http(GIWA_RPC_URL) });
+// GIWA limits requests per second, so contract reads share one multicall and refused requests wait longer.
+const client = createPublicClient({
+  chain: GIWA_SEPOLIA,
+  transport: http(GIWA_RPC_URL, { retryCount: 5, retryDelay: 300 }),
+  batch: { multicall: { batchSize: 8_192 } }
+});
 const guardedDeploymentBlock = BigInt(deployments.contracts.GuardedSend.blockNumber);
 const DEFAULT_SYNC_BLOCK_SPAN = 4_000n;
-const DEFAULT_EVENT_BLOCK_SPAN = 50_000n;
+/** GIWA Sepolia rejects eth_getLogs over more than 10,000 blocks. */
+const MAX_EVENT_BLOCK_SPAN = 10_000n;
+const GIWA_BLOCK_SECONDS = 1n;
+const EVENT_SEARCH_MARGIN = 60n;
+const READ_BATCH_SIZE = 200;
+const LOG_BATCH_SIZE = 3;
+const recallWindow = BigInt(deployments.contracts.GuardedSend.recallWindow);
 
 type PendingTuple = readonly [`0x${string}`, `0x${string}`, bigint, bigint, boolean, boolean];
 
@@ -72,35 +83,90 @@ async function readSend(id: bigint) {
 
 async function readFromSentEvent(eventRow: SentEventRow) {
   const liveRow = await readSend(eventRow.id);
-  return serializePending(eventRow.id, {
-    sender: liveRow.sender,
-    recipient: liveRow.recipient,
-    amount: liveRow.amount,
-    releaseAt: liveRow.releaseAt,
-    claimed: liveRow.claimed,
-    cancelled: liveRow.cancelled
-  }, eventRow.transactionHash);
+  // The contract zeroes the amount once a send is claimed or cancelled, so the event amount is the real one.
+  return serializePending(eventRow.id, { ...liveRow, amount: eventRow.amount }, eventRow.transactionHash);
+}
+
+async function mapInBatches<T, R>(items: readonly T[], size: number, run: (item: T) => Promise<R>) {
+  const results: R[] = [];
+  for (let start = 0; start < items.length; start += size) {
+    results.push(...await Promise.all(items.slice(start, start + size).map(run)));
+  }
+  return results;
+}
+
+/** Closed sends never change, so a warm server keeps them instead of reading them again. */
+const closedSends = new Map<bigint, PendingObject>();
+const sentEvents = new Map<bigint, Pick<SentEventRow, "amount" | "transactionHash">>();
+
+async function readSendCached(id: bigint) {
+  const known = closedSends.get(id);
+  if (known) return known;
+  const row = await readSend(id);
+  if (row.claimed || row.cancelled) closedSends.set(id, row);
+  return row;
+}
+
+/** GIWA makes one block per second and releaseAt is send time plus recall window, so the send block is known. */
+function sentBlock(row: PendingObject, latest: { number: bigint; timestamp: bigint }) {
+  const block = latest.number - (latest.timestamp - (row.releaseAt - recallWindow)) / GIWA_BLOCK_SECONDS;
+  if (block < guardedDeploymentBlock) return guardedDeploymentBlock;
+  return block > latest.number ? latest.number : block;
+}
+
+/** Loads Sent events for these sends. Sends made close together share one log request. */
+async function loadSentEvents(sends: { id: bigint; row: PendingObject }[]) {
+  const missing = sends.filter(({ id }) => !sentEvents.has(id));
+  if (missing.length === 0) return;
+
+  const latest = await client.getBlock();
+  const located = missing
+    .map(({ id, row }) => ({ id, block: sentBlock(row, latest) }))
+    .sort((a, b) => Number(a.block - b.block));
+
+  const groups: { ids: bigint[]; first: bigint; last: bigint }[] = [];
+  for (const { id, block } of located) {
+    const group = groups.at(-1);
+    if (group && block - group.first + EVENT_SEARCH_MARGIN * 2n < MAX_EVENT_BLOCK_SPAN) {
+      group.ids.push(id);
+      group.last = block;
+    } else {
+      groups.push({ ids: [id], first: block, last: block });
+    }
+  }
+
+  await mapInBatches(groups, LOG_BATCH_SIZE, async ({ ids, first, last }) => {
+    const logs = await client.getContractEvents({
+      address: contracts.guardedSend,
+      abi: guardedSendAbi,
+      eventName: "Sent",
+      args: { id: ids },
+      fromBlock: first > EVENT_SEARCH_MARGIN ? first - EVENT_SEARCH_MARGIN : 0n,
+      toBlock: last + EVENT_SEARCH_MARGIN > latest.number ? latest.number : last + EVENT_SEARCH_MARGIN
+    });
+    for (const log of logs) {
+      if (typeof log.args.id !== "bigint" || typeof log.args.amount !== "bigint") continue;
+      sentEvents.set(log.args.id, { amount: log.args.amount, transactionHash: log.transactionHash });
+    }
+  });
 }
 
 async function syncLogs(args: {
   fromBlock: bigint;
-  toBlock: bigint | "latest";
-  sender?: `0x${string}` | undefined;
-  recipient?: `0x${string}` | undefined;
+  toBlock: bigint;
 }) {
-  const latestBlock = args.toBlock === "latest" ? await client.getBlockNumber() : args.toBlock;
+  const latestBlock = args.toBlock;
   const logs = [];
   let fromBlock = args.fromBlock;
 
   while (fromBlock <= latestBlock) {
-    const toBlock = fromBlock + DEFAULT_EVENT_BLOCK_SPAN - 1n > latestBlock
+    const toBlock = fromBlock + MAX_EVENT_BLOCK_SPAN - 1n > latestBlock
       ? latestBlock
-      : fromBlock + DEFAULT_EVENT_BLOCK_SPAN - 1n;
+      : fromBlock + MAX_EVENT_BLOCK_SPAN - 1n;
     const chunk = await client.getContractEvents({
       address: contracts.guardedSend,
       abi: guardedSendAbi,
       eventName: "Sent",
-      args: { sender: args.sender, recipient: args.recipient },
       fromBlock,
       toBlock
     });
@@ -113,31 +179,42 @@ async function syncLogs(args: {
     .filter((logArgs): logArgs is SentEventRow => typeof logArgs.id === "bigint" && Boolean(logArgs.sender && logArgs.recipient && logArgs.transactionHash) && typeof logArgs.amount === "bigint" && typeof logArgs.releaseAt === "bigint");
 
   const rows = await Promise.all(eventRows.map((row) => readFromSentEvent(row)));
-  const lastEventBlock = logs.reduce<bigint | undefined>((latest, log) => {
-    if (typeof log.blockNumber !== "bigint") return latest;
-    return latest === undefined || log.blockNumber > latest ? log.blockNumber : latest;
-  }, undefined);
+  return { rows, eventCount: rows.length };
+}
 
-  return { rows, eventCount: rows.length, lastEventBlock };
+/** Reads current sends from contract state, so it does not depend on how far back the RPC can search. */
+export async function readGuardedSendsFromChain(address: `0x${string}`, role: "sender" | "recipient") {
+  let ids: readonly bigint[];
+  if (role === "sender") {
+    ids = await client.readContract({ address: contracts.guardedSend, abi: guardedSendAbi, functionName: "pendingOf", args: [address] });
+  } else {
+    const count = await client.readContract({ address: contracts.guardedSend, abi: guardedSendAbi, functionName: "sendCount" });
+    ids = Array.from({ length: Number(count) }, (_, index) => BigInt(index));
+  }
+
+  const sends = await mapInBatches(ids, READ_BATCH_SIZE, async (id) => ({ id, row: await readSendCached(id) }));
+  const matching = sends.filter(({ row }) => row[role].toLowerCase() === address.toLowerCase());
+  if (matching.length === 0) return [];
+
+  try {
+    await loadSentEvents(matching);
+  } catch (error) {
+    console.error("Sent event read failed", error);
+  }
+  return matching.map(({ id, row }) => {
+    const event = sentEvents.get(id);
+    return serializePending(id, { ...row, amount: event?.amount ?? row.amount }, event?.transactionHash);
+  });
 }
 
 export async function syncGuardedSendsForAddress(address: `0x${string}`, role: "sender" | "recipient") {
-  const result = await syncLogs({
-    fromBlock: guardedDeploymentBlock,
-    toBlock: "latest",
-    sender: role === "sender" ? address : undefined,
-    recipient: role === "recipient" ? address : undefined
-  });
-
+  const rows = await readGuardedSendsFromChain(address, role);
   try {
-    await upsertGuardedSends(result.rows, result.lastEventBlock);
-    return result;
-  } catch (error) {
-    return {
-      ...result,
-      cacheWarning: error instanceof Error ? error.message : "Activity cache write failed."
-    };
+    await upsertGuardedSends(rows);
+  } catch {
+    // Hosted serverless runtimes may not provide writable project storage. The rows are already complete.
   }
+  return rows;
 }
 
 export async function syncGuardedSendsByBlockCursor(lastSyncedBlock?: string | undefined, blockSpan = DEFAULT_SYNC_BLOCK_SPAN) {

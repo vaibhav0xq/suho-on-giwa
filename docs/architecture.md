@@ -24,11 +24,11 @@ Chain constants and ABI bindings live in `lib/`.
 
 - `lib/giwa.ts` defines GIWA Sepolia, public RPC URLs, and GIWA ecosystem contract addresses used by the app.
 - `lib/app-contracts.ts` reads deployed Suho contract addresses from `deployments.json` and exports the ABI fragments used by the UI.
-- `lib/guarded-send-sync.ts` syncs `GuardedSend` events into the activity store.
+- `lib/guarded-send-sync.ts` reads `GuardedSend` state and events into the activity store.
 
 ## Activity Index
 
-The activity index tracks guarded sends by sender and recipient. The hosted app can rebuild wallet-specific activity from `GuardedSend` events, so a database is not required for the current public testnet build.
+The activity index tracks guarded sends by sender and recipient. The hosted app can rebuild wallet-specific activity from `GuardedSend` contract state, so a database is not required for the current public testnet build.
 
 The local JSON-backed index is a development cache. A Postgres schema is included in `docs/activity-index-postgres.sql` for a managed backend later.
 

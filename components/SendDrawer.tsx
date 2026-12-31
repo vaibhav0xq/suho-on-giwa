@@ -1,10 +1,12 @@
 import { ExternalLink, X } from "lucide-react";
-import { formatEther } from "viem";
 import type { PendingSend } from "../lib/suho-types";
 import {
+  amountLabel,
   explorerAddressUrl,
   explorerTxUrl,
+  isOpenSend,
   releaseLabel,
+  sendActions,
   sendDetailLabel,
   sendDirection,
   sendStatus,
@@ -17,6 +19,7 @@ type SendDrawerProps = {
   send: PendingSend;
   account: `0x${string}` | undefined;
   now: number;
+  recipientFlagged: boolean;
   onClose: () => void;
   onCancel: (id: bigint) => void;
   onClaim: (id: bigint) => void;
@@ -24,12 +27,12 @@ type SendDrawerProps = {
 
 type LifecycleState = "complete" | "active" | "blocked" | "idle";
 
-export function SendDrawer({ send, account, now, onClose, onCancel, onClaim }: SendDrawerProps) {
+export function SendDrawer({ send, account, now, recipientFlagged, onClose, onCancel, onClaim }: SendDrawerProps) {
   const direction = sendDirection(send, account);
   const counterparty = direction === "Sent" ? send.recipient : send.sender;
   const remaining = Math.max(0, Number(send.releaseAt) - now);
-  const canCancel = direction === "Sent" && !send.claimed && !send.cancelled && remaining > 0;
-  const canClaim = direction === "Incoming" && !send.claimed && !send.cancelled && remaining === 0;
+  const { canCancel, canClaim } = sendActions(send, account, now, recipientFlagged);
+  const frozen = recipientFlagged && isOpenSend(send);
 
   const lifecycle: Array<{ label: string; detail: string; state: LifecycleState }> = [
     { label: "Created", detail: "Recorded on GuardedSend", state: "complete" },
@@ -40,8 +43,8 @@ export function SendDrawer({ send, account, now, onClose, onCancel, onClaim }: S
     },
     {
       label: "Release",
-      detail: send.claimed ? "Claimed by recipient" : send.cancelled ? "Stopped" : remaining === 0 ? "Claimable" : "Waiting",
-      state: send.claimed ? "complete" : send.cancelled ? "blocked" : remaining === 0 ? "active" : "idle"
+      detail: send.claimed ? "Claimed by recipient" : send.cancelled ? "Stopped" : frozen ? "Recipient flagged, claim blocked" : remaining === 0 ? "Claimable" : "Waiting",
+      state: send.claimed ? "complete" : send.cancelled || frozen ? "blocked" : remaining === 0 ? "active" : "idle"
     },
     { label: "Final", detail: sendStatus(send), state: send.claimed ? "complete" : send.cancelled ? "blocked" : "idle" }
   ];
@@ -74,8 +77,8 @@ export function SendDrawer({ send, account, now, onClose, onCancel, onClaim }: S
               <span className={sendStatusPill(send)}>{sendStatus(send)}</span>
             </div>
             <div className="grid-4">
-              <Metric label="Amount" value={`${formatEther(send.amount)} ETH`} />
-              <Metric label="Release" value={releaseLabel(send, now)} />
+              <Metric label="Amount" value={amountLabel(send)} />
+              <Metric label="Release" value={releaseLabel(send, now, recipientFlagged)} />
               <Metric label="Direction" value={direction} />
               <Metric label="Counterparty" value={counterparty ? shortAddress(counterparty) : "--"} />
             </div>

@@ -58,7 +58,7 @@ GIWA is EVM-compatible, so the contracts use a standard Solidity, Hardhat, and V
 - Sender cancel flow before release
 - Recipient claim flow after release
 - All, Sent, Incoming, and Closed activity tabs
-- On-chain activity sync from `GuardedSend` events
+- On-chain activity read from `GuardedSend` contract state
 - Local activity index for development caching
 - Optional Postgres schema for managed activity storage later
 - GIWA deployment and verification scripts
@@ -102,7 +102,7 @@ public/       static assets
 
 ## Activity Data
 
-Suho does not require a hosted database for the current public testnet build. The activity API syncs `GuardedSend` events from GIWA Sepolia for the connected wallet and returns those rows directly. The local activity index is a development cache; a managed database can be added later if the project needs faster global history, analytics, or longer retention.
+Suho does not require a hosted database for the current public testnet build. The activity API reads sends for the connected wallet from `GuardedSend` contract state on GIWA Sepolia and returns those rows directly. GIWA limits event searches to 10,000 blocks, so events are only used to look up the original amount and transaction of each send. The local activity index is a development cache; a managed database can be added later if the project needs faster global history, analytics, or longer retention.
 
 ## App Routes
 
@@ -112,7 +112,7 @@ Suho does not require a hosted database for the current public testnet build. Th
 | `/console` | Wallet console and guarded send workflow |
 | `/api/activity-index` | Reads indexed guarded send activity |
 | `/api/activity-index/sync` | Syncs guarded send events |
-| `/api/pending-sends` | Reads wallet activity from GIWA events and the local index |
+| `/api/pending-sends` | Reads wallet activity from contract state and the local index |
 
 ## Setup
 

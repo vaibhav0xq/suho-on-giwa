@@ -1,8 +1,8 @@
 import { Copy, ExternalLink, X } from "lucide-react";
-import { formatEther } from "viem";
 import type { PendingSend, TrustReport } from "../lib/suho-types";
 import {
   NEUTRAL_ICON,
+  amountLabel,
   explorerAddressUrl,
   registryStatuses,
   releaseLabel,
@@ -19,6 +19,7 @@ type RecipientDrawerProps = {
   trustReport: TrustReport;
   riskReasons: string[];
   recipientActivity: PendingSend[];
+  activityCount: number;
   isProfileActivityLoading: boolean;
   now: number;
   onClose: () => void;
@@ -31,6 +32,7 @@ export function RecipientDrawer({
   trustReport,
   riskReasons,
   recipientActivity,
+  activityCount,
   isProfileActivityLoading,
   now,
   onClose,
@@ -76,12 +78,12 @@ export function RecipientDrawer({
             <Metric label="Identity" value={trustReport.dojangVerified ? "Verified" : "Unverified"} />
             <Metric label="Registry" value={registryLabel} />
             <Metric label="Reports" value={String(trustReport.reportCount)} />
-            <Metric label="Activity" value={`${recipientActivity.length} related`} />
+            <Metric label="Activity" value={isProfileActivityLoading ? "..." : String(activityCount)} />
           </div>
 
           <div className="drawer__section">
             <p className="drawer__section-title">Read path</p>
-            <div className="route">
+            <div className="readpath">
               <span>Dojang</span><i /><span>Registry</span><i /><span>Activity</span>
             </div>
           </div>
@@ -89,7 +91,7 @@ export function RecipientDrawer({
           <div className="drawer__section">
             <div className="between">
               <p className="drawer__section-title">Related activity</p>
-              <span className="pill pill--neutral">{isProfileActivityLoading ? "Loading" : `${recipientActivity.length} shown`}</span>
+              <span className="pill pill--neutral">{isProfileActivityLoading ? "Loading" : activityCount > recipientActivity.length ? `Latest ${recipientActivity.length} of ${activityCount}` : `${activityCount} total`}</span>
             </div>
             {isProfileActivityLoading ? (
               <div className="empty">Loading guarded-send activity...</div>
@@ -103,7 +105,7 @@ export function RecipientDrawer({
                     <button key={`profile-activity-${send.id.toString()}`} onClick={() => onSelectSend(send)} className="info-line">
                       <span className="grow stack gap-2">
                         <b className="ladder__label">{direction}</b>
-                        <small className="trow__sub">{formatEther(send.amount)} ETH - {releaseLabel(send, now)}</small>
+                        <small className="trow__sub">{amountLabel(send)} - {releaseLabel(send, now)}</small>
                       </span>
                       <span className={sendStatusPill(send)}>{sendStatus(send)}</span>
                     </button>
